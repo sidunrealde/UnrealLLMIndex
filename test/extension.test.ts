@@ -7,6 +7,7 @@ import { SECTION_START } from '../src/agentInstructions';
 import { canonicalRoot } from '../src/engine/paths';
 import { syncEngineIndex } from '../src/engine/sync';
 import { activate, AGENT_FILE } from '../src/extension';
+import * as claudeCode from '../src/claudeCode';
 import { copyFixture } from './fixtures';
 import { mock, Uri } from './vscode-mock';
 
@@ -17,6 +18,8 @@ const EXTENSION_ROOT = path.resolve(__dirname, '..');
 function fakeContext() {
     return {
         subscriptions: [] as { dispose(): void }[],
+        extensionPath: EXTENSION_ROOT,
+        globalStorageUri: Uri.file(path.join(os.tmpdir(), `ue-llm-index-storage-${process.pid}`)),
         asAbsolutePath: (rel: string) => path.join(EXTENSION_ROOT, rel),
     } as any;
 }
@@ -79,6 +82,8 @@ describe('extension', () => {
             '$(database) Rebuild engine database',
             '$(book) Open INDEX.md',
             '$(settings-gear) Select engine…',
+            '$(plug) Set up Claude Code…',
+            '$(tools) Install skills and workflows…',
             '$(beaker) Run evaluation…',
         ]);
         expect(options?.placeHolder).toBe(`${path.basename(dir)}: UE 9.9.1 not indexed yet`);
@@ -92,7 +97,7 @@ describe('extension', () => {
     it('registers an MCP server that runs the bundled CLI on VS Code\'s Node with the project\'s engine', async () => {
         const provider = mock.mcpProviders.get('unrealLlmIndex');
         const [server] = await provider.provideMcpServerDefinitions();
-        expect(server.label).toBe('Unreal LLM Index');
+        expect(server.label).toBe('unreal-llm-index');
         expect(server.command).toBe(process.execPath);
         expect(server.args.slice(0, 8)).toEqual([path.join(EXTENSION_ROOT, 'dist', 'cli.js'), 'serve', dir, '--no-write', '--cache-dir', cacheDir, '--engine', FAKE_ENGINE]);
         expect(server.args.slice(8, 10)).toEqual(['--memory-dir', path.join(dir, '.llm-memory')]);
@@ -161,6 +166,111 @@ describe('extension', () => {
         watcher.create.fire(Uri.file(path.join(notes, 'stairs.md')));
         vi.runAllTimers();
         expect(indexMd()).toMatch(/Open tasks \(1\):\n- \[stairs\] task \(open\), .*: Finish the stair generator\./);
+    });
+
+    describe('skills and workflows', () => {
+        const skill = () => path.join(dir, '.github/skills/unreal-review/SKILL.md');
+        const pickNames = (target: RegExp, ...names: string[]) => {
+            mock.pick = items => items.filter(i => (i.target ? target.test(i.target.id) : names.includes(i.label)));
+        };
+        const install = () => mock.commands.get('unrealLlmIndex.installSkills')!();
+
+        afterEach(() => vi.restoreAllMocks());
+
+        it('installs what was picked for the agents that were picked', async () => {
+            pickNames(/copilot/, 'unreal-review');
+            await install();
+            expect(fs.readFileSync(skill(), 'utf8')).toContain('name: unreal-review');
+            expect(fs.existsSync(path.join(dir, '.claude'))).toBe(false);
+            // Workflows are Claude Code's
+            expect(mock.quickPicks[1].items.map(i => i.label)).not.toContain('unreal-deep-review');
+            expect(mock.messages.at(-1)).toContain('installed 1 and updated 0 files');
+
+            pickNames(/./, 'unreal-review', 'unreal-deep-review');
+            await install();
+            expect(fs.existsSync(path.join(dir, '.claude/workflows/unreal-deep-review.js'))).toBe(true);
+            const items = mock.quickPicks[3].items;
+            expect(items.find(i => i.label === 'unreal-deep-review')!.description).toBe('Claude Code workflow');
+            await install();
+            expect(mock.quickPicks[5].items.find(i => i.label === 'unreal-deep-review')!.description).toBe('Claude Code workflow · installed');
+            expect(mock.messages.at(-1)).toContain('are up to date');
+        });
+
+        it('asks before replacing edited files', async () => {
+            pickNames(/copilot/, 'unreal-review');
+            await install();
+            fs.appendFileSync(skill(), 'mine');
+            await install();
+            expect(mock.quickPicks[3].items.find(i => i.label === 'unreal-review')!.description).toBe('edited');
+            expect(mock.messages.at(-1)).toContain('Kept files you edited: .github/skills/unreal-review/SKILL.md');
+            expect(fs.readFileSync(skill(), 'utf8')).toContain('mine');
+            mock.press = 'Replace them';
+            await install();
+            expect(fs.readFileSync(skill(), 'utf8')).not.toContain('mine');
+            expect(mock.messages.at(-1)).toContain('replaced 1 edited files');
+        });
+
+        it('preselects Claude Code only where it is used, and writes nothing when cancelled', async () => {
+            const find = vi.spyOn(claudeCode, 'findClaude').mockReturnValue(undefined);
+            mock.pick = () => undefined;
+            await install();
+            find.mockReturnValue('/bin/claude');
+            await install();
+            expect(mock.quickPicks.map(q => q.items.map(i => i.picked))).toEqual([[true, false], [true, true]]);
+            mock.pick = items => (items[0].target ? items : undefined);
+            await install();
+            expect(fs.existsSync(path.join(dir, '.github'))).toBe(false);
+        });
+    });
+
+    describe('Claude Code setup', () => {
+        const launcher = () => path.join(context.globalStorageUri.fsPath, claudeCode.LAUNCHER_FILE);
+
+        afterEach(() => {
+            vi.restoreAllMocks();
+            fs.rmSync(context.globalStorageUri.fsPath, { recursive: true, force: true });
+        });
+
+        it('registers a server that survives updates, for sessions in the workspace folder', async () => {
+            vi.spyOn(claudeCode, 'findClaude').mockReturnValue('/bin/claude');
+            const register = vi.spyOn(claudeCode, 'registerWithClaude').mockResolvedValue({ ok: true, output: 'Added' });
+            await mock.commands.get('unrealLlmIndex.setupClaudeCode')!();
+            expect(register).toHaveBeenCalledWith(
+                '/bin/claude',
+                'unreal-llm-index',
+                {
+                    command: process.execPath,
+                    args: [launcher(), 'serve', dir, '--no-write', '--engine', FAKE_ENGINE, '--cache-dir', cacheDir],
+                    env: { ELECTRON_RUN_AS_NODE: '1' },
+                },
+                dir,
+            );
+            expect(fs.readFileSync(launcher(), 'utf8')).toContain(JSON.stringify(EXTENSION_ROOT));
+            expect(mock.messages.at(-1)).toContain(`Claude Code now has the index of ${path.basename(dir)}`);
+        });
+
+        it('offers the command when Claude Code is missing or refuses', async () => {
+            mock.press = 'Copy command';
+            const find = vi.spyOn(claudeCode, 'findClaude').mockReturnValue(undefined);
+            await mock.commands.get('unrealLlmIndex.setupClaudeCode')!();
+            expect(mock.messages.at(-1)).toContain("Claude Code wasn't found");
+            expect(mock.clipboard).toContain(`claude mcp add --scope local unreal-llm-index -e ELECTRON_RUN_AS_NODE=1 "--" "${process.execPath}" "${launcher()}" serve`);
+
+            find.mockReturnValue('/bin/claude');
+            vi.spyOn(claudeCode, 'registerWithClaude').mockResolvedValue({ ok: false, output: 'policy says no\nmore' });
+            await mock.commands.get('unrealLlmIndex.setupClaudeCode')!();
+            expect(mock.messages.at(-1)).toBe("Unreal LLM Index: Claude Code didn't accept the server: policy says no");
+        });
+
+        it('updates a launcher that exists when the extension starts, and creates none by itself', () => {
+            expect(fs.existsSync(launcher())).toBe(false);
+            fs.mkdirSync(path.dirname(launcher()), { recursive: true });
+            fs.writeFileSync(launcher(), 'old');
+            const second = fakeContext();
+            activate(second);
+            expect(fs.readFileSync(launcher(), 'utf8')).toContain(JSON.stringify(EXTENSION_ROOT));
+            second.subscriptions.forEach((d: { dispose(): void }) => d.dispose());
+        });
     });
 
     it('registers the @unreal chat participant', () => {

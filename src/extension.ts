@@ -3,12 +3,14 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { version } from '../package.json';
-import { MCP_SERVER_LABEL, mergeAgentsFile, renderAgentFile, renderAgentsSection } from './agentInstructions';
+import { claudeAddCommand, findClaude, LAUNCHER_FILE, registerWithClaude, ServerCommand, writeLauncher } from './claudeCode';
+import { mcpServerName, mergeAgentsFile, renderAgentFile, renderAgentsSection } from './agentInstructions';
 import { INDEX_DIR, writeIndex } from './emit';
 import { EngineProvider } from './engineContext';
 import { EngineInstall, listEngineCandidates, locateEngine, versionLabel } from './engine/locate';
 import { defaultCacheDir, engineCachePaths } from './engine/paths';
 import { ProjectIndex } from './indexer';
+import { installKit, KIT_TARGETS, KitFile, KitFileState, kitFiles, listKit } from './kit';
 import { MEMORY_DIR, MemoryStore } from './memory';
 import { registerUnrealParticipant } from './participant';
 import { findRipgrep } from './search';
@@ -26,8 +28,8 @@ export const AGENT_FILE = path.join('.github', 'agents', 'unreal.agent.md');
 interface IndexedProject {
     name: string;
     root: string;
-    /** MCP server label; the first project's is the plain label the bundled agent refers to. */
-    label: string;
+    /** MCP server name; the first project's is the plain name the bundled agent refers to. */
+    server: string;
     index: ProjectIndex;
     engine: EngineProvider;
     install?: EngineInstall;
@@ -351,7 +353,7 @@ export function activate(context: vscode.ExtensionContext) {
             const project: IndexedProject = {
                 name: path.basename(root),
                 root,
-                label: i === 0 ? MCP_SERVER_LABEL : `${MCP_SERVER_LABEL} ${path.basename(root)}`,
+                server: mcpServerName(path.basename(root), i === 0),
                 index: new ProjectIndex(root),
                 engine: undefined as unknown as EngineProvider,
                 disposables: [],
@@ -421,7 +423,7 @@ export function activate(context: vscode.ExtensionContext) {
                         }
                         args.push('--max-result-tokens', String(tokens), '--max-read-lines', String(lines));
                         const engineKey = p.install ? `${versionLabel(p.install.version)}-${p.install.version.changelist}` : 'none';
-                        return new vscode.McpStdioServerDefinition(p.label, process.execPath, args, { ELECTRON_RUN_AS_NODE: '1' }, `${version}+${engineKey}`);
+                        return new vscode.McpStdioServerDefinition(p.server, process.execPath, args, { ELECTRON_RUN_AS_NODE: '1' }, `${version}+${engineKey}`);
                     });
                 },
             }),
@@ -430,11 +432,8 @@ export function activate(context: vscode.ExtensionContext) {
         log('This VS Code version has no MCP server API; only the .llm-index/ files are provided.');
     }
 
-    /** Tools for @unreal and evaluation runs, sized for the request's model. */
-    function chatToolContext(project: IndexedProject | undefined, model: vscode.LanguageModelChat): ToolContext | undefined {
-        if (!project) {
-            return undefined;
-        }
+    /** Tools for @unreal and evaluation runs, sized for the model. */
+    function chatToolContext(project: IndexedProject, model: Pick<vscode.LanguageModelChat, 'maxInputTokens'>): ToolContext {
         project.index.refresh();
         const configured = config().get<number>('maxResultTokens', DEFAULT_RESULT_TOKENS);
         // 0 means "size results to the model"
@@ -448,17 +447,143 @@ export function activate(context: vscode.ExtensionContext) {
         };
     }
 
+    // Only VS Code's Local harness runs chat participants; see participant.ts
     if (typeof vscode.chat?.createChatParticipant === 'function') {
         context.subscriptions.push(
             registerUnrealParticipant({
-                toolContext: request => chatToolContext(projectFor(vscode.window.activeTextEditor?.document.uri), request.model),
+                toolContext: request => {
+                    const project = projectFor(vscode.window.activeTextEditor?.document.uri);
+                    return project && chatToolContext(project, request.model);
+                },
                 maxToolRounds: () => config().get<number>('chat.maxToolRounds', 15),
             }),
         );
     }
 
+    const launcherDir = () => context.globalStorageUri.fsPath;
+
+    /** How Claude Code starts the MCP server: like VS Code does, but without paths that change with updates. */
+    function claudeServer(project: IndexedProject): ServerCommand {
+        const args = [writeLauncher(launcherDir(), context.extensionPath, vscode.env.appRoot), 'serve', project.root, '--no-write'];
+        if (!config().get<boolean>('engine.enabled', true)) {
+            args.push('--no-engine');
+        } else if (project.install?.source === 'setting') {
+            // Otherwise the server finds the engine itself, and follows the .uproject when it changes
+            args.push('--engine', project.install.root);
+        }
+        if (config().get<string>('cacheDir', '')) {
+            args.push('--cache-dir', cacheDir());
+        }
+        if (!project.memory) {
+            args.push('--no-memory');
+        }
+        const tokens = config().get<number>('maxResultTokens', DEFAULT_RESULT_TOKENS);
+        if (tokens && tokens !== DEFAULT_RESULT_TOKENS) {
+            args.push('--max-result-tokens', String(tokens));
+        }
+        const lines = config().get<number>('maxReadLines', DEFAULT_READ_LINES);
+        if (lines !== DEFAULT_READ_LINES) {
+            args.push('--max-read-lines', String(lines));
+        }
+        // A remote host's Node.js moves with every update of the VS Code server
+        return vscode.env.remoteName
+            ? { command: 'node', args, env: {} }
+            : { command: process.execPath, args, env: { ELECTRON_RUN_AS_NODE: '1' } };
+    }
+
+    async function setupClaudeCode(project: IndexedProject) {
+        const server = claudeServer(project);
+        const cwd = workspaceFolderOf(project);
+        const claude = findClaude({ extensionPath: vscode.extensions.getExtension('anthropic.claude-code')?.extensionPath });
+        const offerCommand = async (message: string) => {
+            const copy = await vscode.window.showWarningMessage(message, 'Copy command');
+            if (copy) {
+                await vscode.env.clipboard.writeText(claudeAddCommand(project.server, server));
+            }
+        };
+        if (!claude) {
+            await offerCommand(`Unreal LLM Index: Claude Code wasn't found on this computer. If it is installed, copy the command and run it in a terminal in ${cwd}.`);
+            return;
+        }
+        const result = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: 'Setting up Claude Code', cancellable: false }, () =>
+            registerWithClaude(claude, project.server, server, cwd),
+        );
+        log(`${project.name}: ${claude} mcp add ${project.server}: ${result.output}`);
+        if (!result.ok) {
+            await offerCommand(`Unreal LLM Index: Claude Code didn't accept the server: ${result.output.split('\n')[0]}`);
+            return;
+        }
+        const node = vscode.env.remoteName ? ' It needs Node.js 22.13 or later on the remote host.' : '';
+        void vscode.window.showInformationMessage(
+            `Unreal LLM Index: Claude Code now has the index of ${project.name}. Start a new Claude Code session in ${cwd} to use it.${node}`,
+        );
+    }
+
+    async function installSkills(project: IndexedProject) {
+        const kit = listKit(context.asAbsolutePath('kit'));
+        const folder = workspaceFolderOf(project);
+        const usesClaude = fs.existsSync(path.join(folder, '.claude')) || !!findClaude({ extensionPath: vscode.extensions.getExtension('anthropic.claude-code')?.extensionPath });
+        const targets = await vscode.window.showQuickPick(
+            KIT_TARGETS.map(target => ({
+                label: target.label,
+                description: Object.values(target.folders).join(', '),
+                picked: target.id !== 'claude' || usesClaude,
+                target,
+            })),
+            { canPickMany: true, title: 'Install skills and workflows (1/2)', placeHolder: 'For which agents?' },
+        );
+        if (!targets?.length) {
+            return;
+        }
+        const files = kitFiles(kit, targets.map(t => t.target), folder);
+        const states: Record<KitFileState, string> = { missing: '', current: 'installed', outdated: 'update available', edited: 'edited' };
+        const items = kit
+            .map(item => ({ item, own: files.filter(file => file.item === item) }))
+            .filter(({ own }) => own.length)
+            .map(({ item, own }) => {
+                const state = (['edited', 'outdated', 'missing', 'current'] as const).find(s => own.some(file => file.state === s))!;
+                return {
+                    label: item.name,
+                    description: [item.kind === 'workflow' ? 'Claude Code workflow' : '', states[state]].filter(Boolean).join(' · '),
+                    detail: item.description,
+                    picked: true,
+                    own,
+                };
+            });
+        const chosen = await vscode.window.showQuickPick(items, {
+            canPickMany: true,
+            title: 'Install skills and workflows (2/2)',
+            placeHolder: `Which ones? They are written to ${folder}`,
+        });
+        if (!chosen?.length) {
+            return;
+        }
+        const install = (list: KitFile[], force: boolean) => {
+            const result = installKit(list, folder, force);
+            for (const file of [...result.written, ...result.updated]) {
+                log(`${project.name}: installed ${file.path}`);
+            }
+            return result;
+        };
+        const result = install(chosen.flatMap(c => c.own), false);
+        const changed = result.written.length + result.updated.length;
+        const summary = changed
+            ? `Unreal LLM Index: installed ${result.written.length} and updated ${result.updated.length} files in ${folder}. Type / in a new chat to use them, and commit them to share them with your team.`
+            : 'Unreal LLM Index: the skills and workflows you chose are up to date.';
+        if (!result.kept.length) {
+            void vscode.window.showInformationMessage(summary);
+            return;
+        }
+        const kept = result.kept.map(file => file.path).join(', ');
+        const replace = await vscode.window.showWarningMessage(`${changed ? `${summary} ` : 'Unreal LLM Index: '}Kept files you edited: ${kept}.`, 'Replace them');
+        if (replace) {
+            install(result.kept, true);
+            void vscode.window.showInformationMessage(`Unreal LLM Index: replaced ${result.kept.length} edited files.`);
+        }
+    }
+
     async function createQuestions(project: IndexedProject, file: string) {
-        const ctx = chatToolContext(project, { maxInputTokens: 128_000 } as vscode.LanguageModelChat)!;
+        const ctx = chatToolContext(project, { maxInputTokens: 128_000 });
         const questions = await generateQuestions(ctx);
         fs.mkdirSync(path.dirname(file), { recursive: true });
         fs.writeFileSync(file, renderQuestionsFile(questions), 'utf8');
@@ -490,6 +615,8 @@ export function activate(context: vscode.ExtensionContext) {
                     : []),
                 { label: '$(book) Open INDEX.md', description: 'The project map agents start from', command: 'unrealLlmIndex.openIndex' },
                 { label: '$(settings-gear) Select engine…', description: 'Choose which engine install to index', command: 'unrealLlmIndex.selectEngine' },
+                { label: '$(plug) Set up Claude Code…', description: 'Give Claude Code the index and project memory', command: 'unrealLlmIndex.setupClaudeCode' },
+                { label: '$(tools) Install skills and workflows…', description: 'Add ready-made tasks for your agent to the project', command: 'unrealLlmIndex.installSkills' },
                 { label: '$(beaker) Run evaluation…', description: 'Ask a chat model your evaluation questions and get a report', command: 'unrealLlmIndex.runEvaluation' },
             ];
             const choice = await vscode.window.showQuickPick(items, { title: 'Unreal LLM Index', placeHolder: summary });
@@ -664,7 +791,7 @@ export function activate(context: vscode.ExtensionContext) {
                         model: choice.model,
                         questions: questions!,
                         project: project.root,
-                        toolContext: request => chatToolContext(project, request.model),
+                        toolContext: chatToolContext(project, choice.model),
                         maxToolRounds: config().get<number>('chat.maxToolRounds', 15),
                         grade,
                         config: {
@@ -709,6 +836,20 @@ export function activate(context: vscode.ExtensionContext) {
             await vscode.window.showTextDocument(vscode.Uri.file(out));
         }),
 
+        vscode.commands.registerCommand('unrealLlmIndex.setupClaudeCode', async () => {
+            const project = await pickProject('Set up Claude Code for which project?');
+            if (project) {
+                await setupClaudeCode(project);
+            }
+        }),
+
+        vscode.commands.registerCommand('unrealLlmIndex.installSkills', async () => {
+            const project = await pickProject('Install skills and workflows for which project?');
+            if (project) {
+                await installSkills(project);
+            }
+        }),
+
         vscode.commands.registerCommand('unrealLlmIndex.copyUnrealAgent', async () => {
             const project = await pickProject('Add the Unreal agent to which workspace folder?');
             if (!project) {
@@ -722,7 +863,7 @@ export function activate(context: vscode.ExtensionContext) {
                 }
             }
             fs.mkdirSync(path.dirname(file), { recursive: true });
-            fs.writeFileSync(file, renderAgentFile(projects.map(p => p.label)), 'utf8');
+            fs.writeFileSync(file, renderAgentFile(projects.map(p => p.server)), 'utf8');
             log(`Wrote ${file}`);
             updateContextKeys();
             await vscode.window.showTextDocument(vscode.Uri.file(file));
@@ -751,6 +892,15 @@ export function activate(context: vscode.ExtensionContext) {
             }
         }),
     );
+
+    // Point a launcher that is in use at this version of the extension
+    if (fs.existsSync(path.join(launcherDir(), LAUNCHER_FILE))) {
+        try {
+            writeLauncher(launcherDir(), context.extensionPath, vscode.env.appRoot);
+        } catch (e: any) {
+            log(`Could not update the Claude Code launcher: ${e.message}`);
+        }
+    }
 
     void discover();
 }

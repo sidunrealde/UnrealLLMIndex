@@ -233,7 +233,7 @@ describe('running an evaluation', () => {
         }
     });
 
-    it('runs questions through @unreal with a VS Code chat model, without writing memory', async () => {
+    it('answers questions with a VS Code chat model, without writing memory', async () => {
         const requests: any[] = [];
         const model = {
             name: 'Qwen 3.6',
@@ -256,7 +256,7 @@ describe('running an evaluation', () => {
             model: model as unknown as vscode.LanguageModelChat,
             questions: parseQuestions(JSON.stringify([{ id: 'callers', question: 'Who calls ApplyDamage?', expect: { mentions: ['HurtPlayer'], tools: ['callers'] }, reference: 'HurtPlayer' }])),
             project: ctx.project.root,
-            toolContext: () => ctx,
+            toolContext: ctx,
             maxToolRounds: 5,
             grade: true,
             token: { isCancellationRequested: false, onCancellationRequested: () => ({ dispose() {} }) } as unknown as vscode.CancellationToken,
@@ -267,5 +267,42 @@ describe('running an evaluation', () => {
         expect(run.results[0].promptTokens).toBeGreaterThan(100);
         expect(requests[0].options.tools.map((t: any) => t.name)).not.toContain('remember');
         expect(progress).toEqual(['0/1 callers', '1/1 ']);
+    });
+
+    it('refuses memory writes a model makes up, and says when a question ran out of rounds or failed', async () => {
+        const memory = new MemoryStore(fs.mkdtempSync(path.join(os.tmpdir(), 'ue-llm-index-eval-memory-')));
+        const results: string[] = [];
+        const model = {
+            name: 'Qwen 3.6',
+            vendor: 'customendpoint',
+            maxInputTokens: 200_000,
+            async sendRequest(messages: any[]) {
+                if (messages.some(m => m.content.some((p: any) => p.value === 'Fail?'))) {
+                    throw new Error('server is down');
+                }
+                results.push(...messages.flatMap(m => m.content).filter((p: any) => p.callId && p.content).map((p: any) => p.content[0].value));
+                return {
+                    stream: (async function* () {
+                        yield new LanguageModelToolCallPart('c', 'remember', { text: 'Not asked for.' });
+                    })(),
+                };
+            },
+        };
+        try {
+            const run = await runEvalInChat({
+                model: model as unknown as vscode.LanguageModelChat,
+                questions: parseQuestions(JSON.stringify([{ id: 'loops', question: 'Loop?' }, { id: 'fails', question: 'Fail?' }])),
+                project: ctx.project.root,
+                toolContext: { ...ctx, memory },
+                maxToolRounds: 2,
+                token: { isCancellationRequested: false, onCancellationRequested: () => ({ dispose() {} }) } as unknown as vscode.CancellationToken,
+            });
+            expect(memory.list()).toEqual([]);
+            expect(results).toEqual(['Error: remember is not available here.']);
+            expect(run.results[0].answer).toContain('Stopped after 2 rounds');
+            expect(run.results[1]).toMatchObject({ pass: false, error: 'server is down' });
+        } finally {
+            fs.rmSync(memory.dir, { recursive: true, force: true });
+        }
     });
 });

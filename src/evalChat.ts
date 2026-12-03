@@ -1,34 +1,18 @@
 import * as vscode from 'vscode';
+import { runChatLoop, WRITE_TOOLS } from './chatLoop';
 import { checkAnswer, EvalQuestion, EvalReport, EvalResult, gradingPrompt, parseGrade, summarize } from './eval';
-import { handleChatRequest } from './participant';
 import { ToolContext } from './tools';
 
 export interface ChatEvalOptions {
     model: vscode.LanguageModelChat;
     questions: EvalQuestion[];
     project: string;
-    toolContext(request: vscode.ChatRequest): ToolContext | undefined;
+    toolContext: ToolContext;
     maxToolRounds: number;
     grade?: boolean;
     config?: EvalReport['config'];
     token: vscode.CancellationToken;
     onProgress?(done: number, total: number, id: string): void;
-}
-
-/** A response stream that keeps the answer text and ignores the rest. */
-function collectingStream(): { stream: vscode.ChatResponseStream; text: () => string } {
-    const parts: string[] = [];
-    const ignore = () => undefined;
-    const stream = {
-        markdown: (value: string | vscode.MarkdownString) => parts.push(typeof value === 'string' ? value : value.value),
-        progress: ignore,
-        reference: ignore,
-        anchor: ignore,
-        button: ignore,
-        filetree: ignore,
-        push: ignore,
-    };
-    return { stream: stream as unknown as vscode.ChatResponseStream, text: () => parts.join('') };
 }
 
 async function ask(model: vscode.LanguageModelChat, prompt: string, token: vscode.CancellationToken): Promise<string> {
@@ -43,7 +27,7 @@ async function ask(model: vscode.LanguageModelChat, prompt: string, token: vscod
 }
 
 /**
- * Runs each question through @unreal with a VS Code chat model, such as a self-hosted model added
+ * Answers each question with a VS Code chat model and the index tools, such as a self-hosted model added
  * as a Custom Endpoint, so no endpoint details are needed. Memory is read but never written.
  */
 export async function runEvalInChat(options: ChatEvalOptions): Promise<EvalReport> {
@@ -54,26 +38,25 @@ export async function runEvalInChat(options: ChatEvalOptions): Promise<EvalRepor
         }
         options.onProgress?.(i, options.questions.length, question.id);
         const started = Date.now();
-        const { stream, text } = collectingStream();
-        const request = {
-            prompt: question.question,
-            command: undefined,
-            references: [],
-            toolReferences: [],
-            toolInvocationToken: undefined,
-            model: options.model,
-        } as unknown as vscode.ChatRequest;
+        let answer = '';
         try {
-            const result = await handleChatRequest(request, { history: [] } as unknown as vscode.ChatContext, stream, options.token, {
+            const { outcome, error, rounds, toolCalls, maxPromptTokens } = await runChatLoop({
+                model: options.model,
                 toolContext: options.toolContext,
-                maxToolRounds: () => options.maxToolRounds,
-                readOnlyMemory: true,
+                prompt: question.question,
+                includeTool: name => !WRITE_TOOLS.has(name),
+                maxRounds: options.maxToolRounds,
+                token: options.token,
+                onText: text => {
+                    answer += text;
+                },
             });
-            const answer = text();
-            const toolCalls: string[] = result.metadata?.toolCalls ?? [];
+            if (outcome === 'stopped') {
+                answer += `\n\n_Stopped after ${rounds} rounds of tool calls._`;
+            }
             const checks = checkAnswer(question, answer, toolCalls);
             let grade: EvalResult['grade'];
-            if (options.grade && question.reference && !result.errorDetails) {
+            if (options.grade && question.reference && !error) {
                 grade = parseGrade(await ask(options.model, gradingPrompt(question, answer), options.token));
             }
             results.push({
@@ -81,17 +64,17 @@ export async function runEvalInChat(options: ChatEvalOptions): Promise<EvalRepor
                 question: question.question,
                 answer,
                 toolCalls,
-                rounds: result.metadata?.rounds ?? 0,
+                rounds,
                 ms: Date.now() - started,
-                promptTokens: result.metadata?.maxPromptTokens,
+                promptTokens: maxPromptTokens,
                 promptTokensEstimated: true,
                 checks,
-                pass: !result.errorDetails && checks.every(c => c.pass),
+                pass: !error && checks.every(c => c.pass),
                 grade,
-                error: result.errorDetails?.message,
+                error,
             });
         } catch (e: any) {
-            results.push({ id: question.id, question: question.question, answer: text(), toolCalls: [], rounds: 0, ms: Date.now() - started, checks: [], pass: false, error: String(e?.message ?? e) });
+            results.push({ id: question.id, question: question.question, answer, toolCalls: [], rounds: 0, ms: Date.now() - started, checks: [], pass: false, error: String(e?.message ?? e) });
         }
     }
     options.onProgress?.(results.length, options.questions.length, '');

@@ -39,17 +39,30 @@ const clip = (text: string) => {
     return trimmed.length > MAX_LINE ? `${trimmed.slice(0, MAX_LINE)}…` : trimmed;
 };
 
+/** VS Code's app folder, or every version's if an update removed it: on Windows each has its own, <install>/<commit>/resources/app. */
+function existingAppRoots(appRoot: string): string[] {
+    if (fs.existsSync(appRoot)) {
+        return [appRoot];
+    }
+    const install = path.resolve(appRoot, '../../..');
+    try {
+        return fs.readdirSync(install).map(commit => path.join(install, commit, 'resources', 'app'));
+    } catch {
+        return [];
+    }
+}
+
 /**
  * A ripgrep binary: $UE_LLM_INDEX_RG, the one bundled with VS Code (under `appRoot`), or rg on the PATH.
  */
-export function findRipgrep(appRoot?: string): string | undefined {
+export function findRipgrep(appRoot: string | undefined = process.env.UE_LLM_INDEX_APP_ROOT): string | undefined {
     const exe = process.platform === 'win32' ? 'rg.exe' : 'rg';
     const candidates = [process.env.UE_LLM_INDEX_RG ?? ''];
-    if (appRoot) {
+    for (const root of appRoot ? existingAppRoots(appRoot) : []) {
         candidates.push(
-            path.join(appRoot, 'node_modules.asar.unpacked', '@vscode', 'ripgrep-universal', 'bin', `${process.platform}-${process.arch}`, exe),
-            path.join(appRoot, 'node_modules.asar.unpacked', '@vscode', 'ripgrep', 'bin', exe),
-            path.join(appRoot, 'node_modules', '@vscode', 'ripgrep', 'bin', exe),
+            path.join(root, 'node_modules.asar.unpacked', '@vscode', 'ripgrep-universal', 'bin', `${process.platform}-${process.arch}`, exe),
+            path.join(root, 'node_modules.asar.unpacked', '@vscode', 'ripgrep', 'bin', exe),
+            path.join(root, 'node_modules', '@vscode', 'ripgrep', 'bin', exe),
         );
     }
     candidates.push(...(process.env.PATH ?? '').split(path.delimiter).filter(Boolean).map(dir => path.join(dir, exe)));

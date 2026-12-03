@@ -113,6 +113,23 @@ function numberedRange(ctx: ToolContext, index: SourceIndex, range: SourceRange)
     return `// ${label}${clipped}\n${body}`;
 }
 
+/** Where a declaration starts if a UE_DEPRECATED macro above it is counted in. */
+function startWithDeprecation(index: SourceIndex, file: string, startLine: number): number {
+    const lines = index.readFileLines(file);
+    for (let line = startLine - 1; line >= Math.max(1, startLine - 6); line--) {
+        const text = lines[line - 1]?.trim() ?? '';
+        if (/^UE_DEPRECATED\w*\s*\(/.test(text)) {
+            // With a declaration on the same line, it belongs to that one
+            return /[;{}]\s*(\/\/.*)?$/.test(text) ? startLine : line;
+        }
+        // Only the rest of the message or another macro can come in between
+        if (!/^("|UFUNCTION\b|UPROPERTY\b|template\b)/.test(text)) {
+            break;
+        }
+    }
+    return startLine;
+}
+
 function symbolLine(index: SourceIndex, s: CodeSymbol): string {
     const location = s.isDefinition ? `${index.shortPath(s.file)}:${s.startLine}-${s.endLine}` : `${index.shortPath(s.file)}:${s.line}`;
     const defs = s.definitions?.length ? ` → ${s.definitions.map(d => `${index.shortPath(d.file)}:${d.startLine}-${d.endLine}`).join(', ')}` : '';
@@ -301,7 +318,7 @@ export const TOOLS: ToolDef<any>[] = [
         name: 'read_symbol',
         title: 'Read symbol source',
         description:
-            'Source code of one symbol with line numbers: a function\'s declaration and its implementation, or a class/struct/enum declaration (large classes return their member outline instead). Use a qualified name like "UAgent::ToJsonObject" or "ACharacter::Jump" when a name exists in several classes. The project is searched before the engine.',
+            'Source code of one symbol with line numbers: a function\'s declaration (with UE_DEPRECATED, if it is deprecated) and its implementation, or a class/struct/enum declaration (large classes return their member outline instead). Use a qualified name like "UAgent::ToJsonObject" or "ACharacter::Jump" when a name exists in several classes. The project is searched before the engine.',
         input: {
             name: z.string().describe('Symbol name, e.g. "UAgent::ToJsonObject", "ACharacter::Jump" or "FAttachment"'),
             scope: scopeInput('all'),
@@ -357,7 +374,7 @@ export const TOOLS: ToolDef<any>[] = [
             }
             const ranges = new Map<string, SourceRange>();
             for (const s of matches) {
-                ranges.set(`${s.file}:${s.startLine}`, { file: s.file, startLine: s.startLine, endLine: s.endLine });
+                ranges.set(`${s.file}:${s.startLine}`, { file: s.file, startLine: s.isDefinition ? s.startLine : startWithDeprecation(index, s.file, s.startLine), endLine: s.endLine });
                 for (const d of s.definitions ?? []) {
                     ranges.set(`${d.file}:${d.startLine}`, d);
                 }

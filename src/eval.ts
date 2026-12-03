@@ -62,7 +62,7 @@ export interface EvalResult {
 export interface EvalReport {
     kit: 1;
     createdAt: string;
-    /** "vscode" (a VS Code chat model through @unreal) or "cli" (an OpenAI-compatible endpoint). */
+    /** "vscode" (a VS Code chat model) or "cli" (an OpenAI-compatible endpoint). */
     runner: 'vscode' | 'cli';
     model: string;
     project: string;
@@ -226,7 +226,7 @@ export function renderReport(report: EvalReport): string {
     const out = [
         `# Evaluation: ${report.model}`,
         '',
-        `${report.createdAt.slice(0, 16).replace('T', ' ')} UTC · ${report.runner === 'vscode' ? 'VS Code chat model, through @unreal' : 'OpenAI-compatible endpoint, through the MCP tools'} · ${report.project}`,
+        `${report.createdAt.slice(0, 16).replace('T', ' ')} UTC · ${report.runner === 'vscode' ? 'VS Code chat model' : 'OpenAI-compatible endpoint, through the MCP tools'} · ${report.project}`,
         '',
         '| Passed | Avg. tool calls | Avg. time | Avg. largest prompt | Avg. grade |',
         '|---|---|---|---|---|',

@@ -159,6 +159,9 @@ export const mock = {
     messages: [] as string[],
     progress: [] as { title?: string; location: ProgressLocation }[],
     openedDocuments: [] as string[],
+    clipboard: '',
+    /** Which button the "user" presses on a warning; none by default. */
+    press: undefined as string | undefined,
     statusText: '',
     statusCommand: undefined as string | undefined,
     statusBackground: undefined as ThemeColor | undefined,
@@ -178,6 +181,8 @@ export const mock = {
         this.messages = [];
         this.progress = [];
         this.openedDocuments = [];
+        this.clipboard = '';
+        this.press = undefined;
         this.statusText = '';
         this.statusCommand = undefined;
         this.statusBackground = undefined;
@@ -219,9 +224,9 @@ export const window = {
         mock.messages.push(message);
         return undefined;
     },
-    showWarningMessage: async (message: string) => {
+    showWarningMessage: async (message: string, ...items: unknown[]) => {
         mock.messages.push(message);
-        return undefined;
+        return items.find(item => item === mock.press);
     },
     showErrorMessage: async (message: string) => {
         mock.messages.push(message);
@@ -241,7 +246,17 @@ export const window = {
     },
 };
 
-export const env = { appRoot: '' };
+export const env = {
+    appRoot: '',
+    remoteName: undefined as string | undefined,
+    clipboard: {
+        writeText: async (text: string) => {
+            mock.clipboard = text;
+        },
+    },
+};
+
+export const extensions = { getExtension: () => undefined };
 
 export const workspace = {
     isTrusted: true,

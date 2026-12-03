@@ -12,6 +12,7 @@ import { EngineBusyError, readEngineVersionAt, readIndexMeta, syncEngineIndex } 
 import { compareReports, EVAL_DIR, EvalReport, generateQuestions, loadQuestions, QUESTIONS_FILE, renderQuestionsFile, writeReport } from './eval';
 import { runEvalWithEndpoint } from './evalCli';
 import { ProjectIndex } from './indexer';
+import { installKit, KIT_TARGETS, kitFiles, listKit } from './kit';
 import { MEMORY_DIR, MemoryStore } from './memory';
 import { indexSections, startServer } from './server';
 import { findRipgrep } from './search';
@@ -33,6 +34,9 @@ Usage:
   ue-llm-index eval run [questions.json] --base-url <url>/v1 --model <name> [--api-key <key>] [--grade] [--label <text>]
                                                       Answer each question with the model and the tools; write a report
   ue-llm-index eval compare <a.json> <b.json>         Compare two evaluation reports
+  ue-llm-index skills list                            List the skills and workflows that can be installed into a project
+  ue-llm-index skills install [name…] [--dir <folder>] [--target ${KIT_TARGETS.map(t => t.id).join(',')}] [--force]
+                                                      Install all or some of them; files you edited are kept unless --force
 
 Options:
   --engine <dir>              Engine install to use (the folder containing Engine/), instead of the project's EngineAssociation
@@ -40,17 +44,23 @@ Options:
   --cache-dir <dir>           Where engine indexes are kept (default ${defaultCacheDir()})
   --memory-dir <dir>          Project memory folder (default <project>/${MEMORY_DIR})
   --no-memory                 Turn project memory off
-  --rg <path>                 ripgrep for engine searches (default: $UE_LLM_INDEX_RG or rg on PATH)
+  --rg <path>                 ripgrep for engine searches (default: $UE_LLM_INDEX_RG, VS Code's if $UE_LLM_INDEX_APP_ROOT is set, or rg on PATH)
   --max-result-tokens <n>     Size cap for each tool result (default 8000)
   --max-read-lines <n>        Lines per read (default 400)
   --read-only-memory          serve: leave out the tools that change project memory
+  --dir <folder>              skills install: the folder you open in VS Code or start Claude Code in (default: current directory)
+  --target <agents>           skills install: copilot (.github/skills), claude (.claude/skills and .claude/workflows), or both (default)
+  --force                     skills install, eval init: replace files that exist or that you edited
 
 projectDir is a folder containing a .uproject (or the .uproject itself).
-It defaults to $UE_LLM_INDEX_PROJECT, then the current directory.`;
+It defaults to $UE_LLM_INDEX_PROJECT, then the current directory.
+
+Claude Code: claude mcp add --scope local unreal-llm-index -- node <path>/dist/cli.js serve <projectDir>
+User guide:  https://github.com/sidunrealde/UnrealLLMIndex/blob/main/docs/USER_GUIDE.md`;
 
 const VALUE_FLAGS = new Set([
     'out', 'engine', 'cache-dir', 'memory-dir', 'rg', 'max-result-tokens', 'max-read-lines', 'jobs', 'project',
-    'base-url', 'model', 'api-key', 'steps', 'label',
+    'base-url', 'model', 'api-key', 'steps', 'label', 'dir', 'target',
 ]);
 
 function parseArgs(argv: string[]) {
@@ -289,6 +299,47 @@ async function evalCommand(sub: string | undefined, rest: string[], args: Args) 
     }
 }
 
+function skillsCommand(sub: string | undefined, names: string[], args: Args) {
+    const kit = listKit(path.join(__dirname, '..', 'kit'));
+    switch (sub) {
+        case 'list':
+            for (const item of kit) {
+                console.log(`${item.name} (${item.kind === 'workflow' ? 'Claude Code workflow' : 'skill'})\n  ${item.description}`);
+            }
+            return;
+        case 'install': {
+            const unknown = names.filter(name => !kit.some(item => item.name === name));
+            if (unknown.length) {
+                throw new Error(`No skill or workflow named ${unknown.join(', ')}. Use: ${kit.map(item => item.name).join(', ')}.`);
+            }
+            const ids = args.flags.has('target') ? (args.value('target') ?? '').split(',').map(id => id.trim()) : KIT_TARGETS.map(t => t.id);
+            const targets = ids.map(id => KIT_TARGETS.find(t => t.id === id));
+            if (targets.includes(undefined)) {
+                throw new Error(`--target takes ${KIT_TARGETS.map(t => t.id).join(', ')} or several of them, separated by commas.`);
+            }
+            const dir = path.resolve(args.value('dir') ?? '.');
+            if (!fs.existsSync(dir)) {
+                throw new Error(`${dir} does not exist.`);
+            }
+            const items = names.length ? kit.filter(item => names.includes(item.name)) : kit;
+            const files = kitFiles(items, targets.map(t => t!), dir);
+            if (!files.length) {
+                throw new Error('Workflows only work in Claude Code: use --target claude.');
+            }
+            const result = installKit(files, dir, args.flags.has('force'));
+            for (const [label, list] of [['Created', result.written], ['Updated', result.updated], ['Unchanged', result.current], ['Kept (edited)', result.kept]] as const) {
+                list.forEach(file => console.log(`${label.padEnd(14)} ${file.path}`));
+            }
+            if (result.kept.length) {
+                console.log('\nPass --force to replace edited files.');
+            }
+            return;
+        }
+        default:
+            throw new Error(`Unknown skills command "${sub ?? ''}". Use list or install.`);
+    }
+}
+
 async function main() {
     const args = parseArgs(process.argv.slice(2));
     if (args.flags.has('version')) {
@@ -341,6 +392,9 @@ async function main() {
             break;
         case 'eval':
             await evalCommand(rest[0], rest.slice(1), args);
+            break;
+        case 'skills':
+            skillsCommand(rest[0], rest.slice(1), args);
             break;
         case 'tool': {
             const [name, json] = rest;
