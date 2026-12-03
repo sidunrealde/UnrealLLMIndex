@@ -4,9 +4,18 @@ import { exampleFile, outlineFilePath, UNREAL_CONVENTIONS } from './outline';
 export const SECTION_START = '<!-- unreal-llm-index:start -->';
 export const SECTION_END = '<!-- unreal-llm-index:end -->';
 
-/** The MCP server's name in VS Code, and the tool-set name agent files use for its tools. */
-export const MCP_SERVER_LABEL = 'Unreal LLM Index';
-export const toolSetName = (label: string) => label.toLowerCase().replace(/\s+/g, '-');
+/**
+ * The MCP server's name in VS Code and Claude Code. Agent files refer to its tools as `<name>/*`. VS Code's
+ * Local harness turns a label into that name (lower case, hyphens), but its Copilot harness compares it with
+ * the label as it is, so the label has to be the name already.
+ */
+export const MCP_SERVER_NAME = 'unreal-llm-index';
+
+/** A project's server name: the plain name for the first project, with the project's name for the others. */
+export function mcpServerName(project: string, first: boolean): string {
+    const slug = project.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+    return first || !slug ? MCP_SERVER_NAME : `${MCP_SERVER_NAME}-${slug}`;
+}
 
 /**
  * Instructions for coding agents, written between markers into the project's AGENTS.md.
@@ -51,7 +60,7 @@ const TOOL_STEPS = [
         'When you and the user decide something, learn something non-obvious about the code, hit a gotcha, or leave work unfinished, save it with remember, attached to the symbols involved.',
 ];
 
-/** System prompt for agents that have the tools (agent-smoke and the @unreal participant). */
+/** System prompt for agents that have the tools (agent-smoke, evaluation runs and the @unreal participant). */
 export const TOOL_AGENT_PROMPT = [
     'You are working in an Unreal Engine C++ project that is indexed by the unreal-llm-index tools, together with its engine and all engine and Marketplace plugins. Your context is limited, so:',
     ...TOOL_STEPS,
@@ -60,11 +69,11 @@ export const TOOL_AGENT_PROMPT = [
 ].join('\n');
 
 /**
- * The "Unreal" custom agent for VS Code chat. `servers` are the MCP server labels whose tools it may use.
- * The extension bundles the version for the default label; the Copy command writes one per workspace.
+ * The "Unreal" custom agent for VS Code chat. `servers` are the MCP servers whose tools it may use.
+ * The extension bundles the version for the default name; the Copy command writes one per workspace.
  */
-export function renderAgentFile(servers: string[] = [MCP_SERVER_LABEL]): string {
-    const tools = [...servers.map(label => `${toolSetName(label)}/*`), 'read', 'search', 'edit', 'execute', 'todo'];
+export function renderAgentFile(servers: string[] = [MCP_SERVER_NAME]): string {
+    const tools = [...servers.map(name => `${name}/*`), 'read', 'search', 'edit', 'execute', 'todo'];
     return [
         '---',
         'name: Unreal',
@@ -79,6 +88,75 @@ export function renderAgentFile(servers: string[] = [MCP_SERVER_LABEL]): string 
         'Before changing code, read the declarations involved and follow the conventions of the surrounding code. Cite file paths with line numbers when you explain code.',
         '',
         UNREAL_CONVENTIONS,
+        '',
+    ].join('\n');
+}
+
+export const SAVE_MEMORY_PROMPT = [
+    'Save what this conversation established to project memory, so later sessions start from it.',
+    'First call recall to see what is already saved. Then, for each decision made, non-obvious fact learned about the code, gotcha found, or task left unfinished,',
+    'call remember with one self-contained note of one or two sentences, attached to the symbols or files it is about.',
+    'Update notes that changed with update_note instead of adding duplicates, and mark finished tasks done.',
+    'Skip anything obvious from the code itself. Finish with one line saying what you saved.',
+].join(' ');
+
+export const SHOW_MEMORY_PROMPT = [
+    'Show what is in project memory. Call recall once with include_done true and limit 50, and no other filters, then list every note it returns:',
+    'open tasks first, then decisions, gotchas, facts, summaries and finished tasks. Keep each note\'s id, its text and what it is about, and point out notes marked possibly outdated.',
+    'Don\'t look anything else up, and don\'t change any notes.',
+].join(' ');
+
+export interface MemoryCommand {
+    /** The skill's folder and slash command in VS Code. */
+    skill: string;
+    /** The MCP prompt's name, for clients that list prompts as commands. */
+    prompt: string;
+    title: string;
+    description: string;
+    argumentHint?: string;
+    text: string;
+}
+
+/** Project memory commands: skills in VS Code chat, MCP prompts in Claude Code and other clients. */
+export const MEMORY_COMMANDS: MemoryCommand[] = [
+    {
+        skill: 'unreal-save',
+        prompt: 'save',
+        title: 'Save to project memory',
+        description: 'Save this conversation\'s decisions, facts, gotchas and open tasks to the Unreal project\'s memory.',
+        argumentHint: 'What to focus on (optional)',
+        text: SAVE_MEMORY_PROMPT,
+    },
+    {
+        skill: 'unreal-memory',
+        prompt: 'memory',
+        title: 'Show project memory',
+        description: 'Show the Unreal project\'s memory, with the open tasks, decisions, gotchas and facts from earlier sessions.',
+        text: SHOW_MEMORY_PROMPT,
+    },
+];
+
+/** What a memory command tells the model. */
+export function memoryCommandText(command: MemoryCommand): string {
+    return command.argumentHint ? `${command.text}
+
+If the user added anything to the command, take it into account.` : command.text;
+}
+
+/** A SKILL.md that runs a memory command, only when the user asks for it. */
+export function renderSkillFile(command: MemoryCommand): string {
+    return [
+        '---',
+        `name: ${command.skill}`,
+        `description: ${command.description}`,
+        ...(command.argumentHint ? [`argument-hint: ${command.argumentHint}`] : []),
+        'disable-model-invocation: true',
+        '---',
+        `# ${command.title}`,
+        '',
+        'Use the unreal-llm-index tools.',
+        '',
+        memoryCommandText(command),
         '',
     ].join('\n');
 }

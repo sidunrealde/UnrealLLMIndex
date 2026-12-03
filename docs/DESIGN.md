@@ -50,19 +50,21 @@ It finds all 1,330 `UCLASS` types in the Engine module; that count is the regres
 ### 3. One index, every surface
 
 There is one tool registry (`tools.ts`). Each tool is a name, a description, a zod input schema, a read-only flag and a function. It is exposed three ways:
-- **An MCP server** (`server.ts`) for VS Code agent mode, the Unreal agent, and any other MCP client.
-- **The `@unreal` chat participant** (`participant.ts`), which calls the same functions in-process.
+- **An MCP server** (`server.ts`) for VS Code agent mode, the Unreal agent, Claude Code, and any other MCP client.
+- **An in-process tool loop** (`chatLoop.ts`) over VS Code's language model API, for evaluation runs and the deprecated `@unreal` participant.
 - **The command line** (`cli.ts`), including `tool <name> <json>` for scripting and debugging.
 
-For agents that can only read files, the same renderers write `.llm-index/`. No surface has abilities the others lack, so a model that works well in one works well in all.
+For agents that can only read files, the same renderers write `.llm-index/`. The surfaces share every lookup, so a model that works well in one works well in all. Project memory's two commands follow the same rule: one text in `agentInstructions.ts` becomes a skill in VS Code and a prompt in MCP clients.
+
+The skills in `kit/` are written once too. They name tools, not clients, so the same file works in VS Code chat and Claude Code.
 
 ### 4. Any model, including small local ones
 
 Nothing is tied to a provider:
-- **The same tools everywhere:** the MCP server works with any client, and `@unreal` uses whichever model the user selected, including self-hosted models added as Custom Endpoints.
+- **The same tools everywhere:** the MCP server works with any client, and the tool loop uses whichever model the user selected, including self-hosted models added as Custom Endpoints.
 - **Easy for small models:** there are few tools (14), with flat JSON schemas (strings, numbers, enums) and plain-text results.
 - **Descriptions that teach:** instructions say when to use each tool, not just what it returns.
-- **A fallback:** when a model can't call tools at all, `@unreal` answers from the index plus lookups of the names in the question.
+- **A fallback:** when a model can't call tools at all, the tool loop answers from the index plus lookups of the names in the question.
 
 ### 5. The engine is shared, local, read-only, and never shipped
 
@@ -120,13 +122,13 @@ Whether a change helps depends on the model. A tweak that helps a frontier model
 - **Optional grading** against a reference answer.
 - **Reports** that can be compared across runs.
 
-The VS Code runner uses the same `@unreal` path as chat. It works with any model configured in VS Code, so an organization's private endpoint never has to be shared.
+The VS Code runner uses the tool loop in `chatLoop.ts`, which needs no chat UI. It works with any model configured in VS Code, so an organization's private endpoint never has to be shared.
 
 ### 10. Safe by default
 
 - **Read-only means no prompts:** lookup tools are annotated read-only, so VS Code runs them without confirmation. Only memory writes ask.
 - **Confined paths:** tools resolve paths only inside the project and the engine install. The memory tools write only in `.llm-memory/`.
-- **Nothing written unasked:** the extension writes nothing into a project beyond `.llm-index/`, unless a command is run: AGENTS.md, the agent file, evaluation files. Memory writes come from the tools.
+- **Nothing written unasked:** the extension writes nothing into a project beyond `.llm-index/`, unless a command is run: AGENTS.md, the agent file, skills and workflows, evaluation files. Memory writes come from the tools.
 - **Untrusted workspaces** get limited support: no index files are written, and the engine path and cache settings are ignored.
 
 ## Architecture
@@ -145,12 +147,12 @@ flowchart LR
     EI --> T
     M --> MS[MemoryStore] --> T
     T --> MCP[MCP server]
-    T --> PAR["@unreal participant"]
+    T --> LOOP[Tool loop]
     T --> CLI[CLI]
     PI --> FILES[.llm-index/ files]
-    MCP --> VS[VS Code agent mode / Unreal agent / other MCP clients]
-    PAR --> VS
-    T --> EV[Evaluation kit]
+    MCP --> VS[VS Code agent mode / Unreal agent / Claude Code / other MCP clients]
+    LOOP --> EV[Evaluation kit]
+    LOOP --> PAR["@unreal, deprecated"]
 ```
 
 | Area | Files | Responsibility |
@@ -161,7 +163,8 @@ flowchart LR
 | Engine | `engine/locate.ts`, `enablement.ts`, `sync.ts`, `parseWorker.ts`, `schema.ts`, `engineIndex.ts`, `paths.ts`, `engineContext.ts` | Find the install; decide what the project enables; build and update the database; query it; tie it to the project. |
 | Output | `outline.ts`, `emit.ts` | Render the map, module summaries and file outlines (with compact forms for huge files); write `.llm-index/`. |
 | Tools | `tools.ts`, `codeSearch.ts`, `search.ts`, `references.ts`, `memory.ts` | The tool registry, code search (ripgrep from VS Code or a JavaScript fallback), references and callers, project memory. |
-| Surfaces | `server.ts`, `participant.ts`, `extension.ts`, `cli.ts`, `agentInstructions.ts` | MCP server, chat participant, VS Code wiring, command line, and the instructions given to agents. |
+| Surfaces | `server.ts`, `chatLoop.ts`, `participant.ts`, `extension.ts`, `claudeCode.ts`, `cli.ts`, `agentInstructions.ts` | MCP server, tool loop, the deprecated participant, VS Code wiring, Claude Code setup, command line, and the instructions given to agents. |
+| Kit | `kit/skills/`, `kit/workflows/`, `kit.ts` | Skills and Claude Code workflows that users install into a project, and the installer behind the VS Code command and the CLI. |
 | Evaluation | `eval.ts`, `evalChat.ts`, `evalCli.ts`, `agentLoop.ts` | Questions, checks, grading, reports; runners for VS Code chat models and OpenAI-compatible endpoints. |
 
 ### What happens when…
@@ -197,7 +200,12 @@ flowchart LR
 | SQLite (`node:sqlite`) for the engine, memory for the project | The engine is huge and read-mostly; the project is small and changes constantly | Needs Node.js 22.13+ (VS Code 1.138+) |
 | Store locations, not text; one index on each name's lower-case short name | UE 5.8's database stays at ~290 MB (the first layout, with duplicate name columns, was ~470 MB); outlines are always current | Signatures need a re-parse when shown (a few ms per file, cached) |
 | Build in a child process with worker threads | Keeps the editor responsive; 15 s instead of 80 s for UE 5.8 | Progress goes through a JSON-lines pipe (throttled; per-chunk writes slowed builds 5×) |
-| MCP server and a chat participant | MCP reaches every client; the participant controls context (starting map, trimming, references) | Two entry points to keep equivalent, hence one shared tool registry |
+| MCP as the main surface; the chat participant is deprecated | MCP reaches every client. VS Code's Copilot harness doesn't run participants, and its Local harness is due for removal in February 2027 | The client owns the conversation, so we no longer control the starting map, trimming or clickable references in chat |
+| MCP server names are already in the form agent files use (`unreal-llm-index`) | The Local harness turns a label into that form, the Copilot harness compares it as it is, and Claude Code allows only letters, digits, `-` and `_` | A plainer name in the tools picker |
+| Claude Code runs a launcher, not the extension's `cli.js` | The extension's folder and VS Code's ripgrep move with every update | One small script in VS Code's storage, written only by the setup command |
+| Skills are installed into the project, not contributed by the extension | They reach Claude Code and teammates, can be edited, and cost no context in projects that don't want them | Updating them is a command the user runs |
+| Installed skills end in a line with a hash of their text | Untouched files can be updated and edited ones kept, without a manifest that would have to stay in step | One comment line per file |
+| Workflows run only when asked for | Claude Code may start one by itself, and one costs several times as much as the skill for the same task | Their descriptions have to say so, and a test checks that they do |
 | Memory as Markdown files in the repo | Visible, editable, reviewable, shareable without a service, conflict-free | Notes must stay short; very large memories would need search beyond word matching |
 | Evaluation through the user's own chat model | Private endpoints never leave the machine; measures what users actually use | Token counts in VS Code are estimates |
 | Engine search limited to what the project uses by default | Relevant results, and search time in seconds rather than tens of seconds | Code elsewhere needs an explicit `path_filter` |
@@ -219,14 +227,18 @@ Semantic (embedding) search is not a non-goal, just not built yet. Name- and str
 ## Testing
 
 - **Fixtures:** `test/fixtures/SampleGame` is a small project exercising Unreal macros, delegates and plugins. `test/fixtures/FakeEngine` is a miniature engine install with modules, engine, default-on, dependency, unused and Fab plugins, platform extensions, and folders that must be skipped.
-- **Unit tests** (Vitest) cover parsing, scanning, engine discovery against captured `reg query` output and launcher files, enablement rules, engine sync (first build, incremental changes, locks, cancellation), every tool over MCP, references, memory and fingerprints, the chat participant with a scripted fake model, the extension with a `vscode` mock, and both evaluation runners.
+- **Unit tests** (Vitest) cover parsing, scanning, engine discovery against captured `reg query` output and launcher files, enablement rules, engine sync (first build, incremental changes, locks, cancellation), every tool over MCP, references, memory and fingerprints, the tool loop and chat participant with a scripted fake model, the Claude Code launcher across simulated updates, the extension with a `vscode` mock, the kit's installer, and both evaluation runners.
+- **The kit:** tests check that skills have frontmatter every agent accepts and name only tools that exist, and run the workflows with scripted agents, including failed and dropped ones. Whether a skill makes a model do the right thing needs a real model: plant bugs in a scratch project, run the skill, and compare with a run without it.
 - **Real-engine checks:** parsing throughput, database size, sync time, and query latency are measured against an installed UE 5.8 whenever the engine code changes.
 - **CI** runs typecheck, tests and packaging on Windows for every pull request, and publishes on merge to `main` when the version changes.
 - **The evaluation kit** is the last line: it tells whether a change actually helps a real model on a real project.
 
 ## Extending
 
-- **A new tool:** add a `defineTool` entry in `tools.ts`: a name, a description written for a model, a flat zod schema, `readOnly: false` if it writes, and a function returning text. It appears in MCP, `@unreal` and the CLI automatically. Update the steps in `agentInstructions.ts` and regenerate `agents/unreal.agent.md` (a test checks they match).
+- **A new tool:** add a `defineTool` entry in `tools.ts`: a name, a description written for a model, a flat zod schema, `readOnly: false` if it writes, and a function returning text. It appears in MCP, the tool loop and the CLI automatically. Update the steps in `agentInstructions.ts` and regenerate `agents/unreal.agent.md` (a test checks they match).
+- **A new memory command:** add it to `MEMORY_COMMANDS` in `agentInstructions.ts`, generate its `skills/<name>/SKILL.md`, and list that file under `files` and `chatSkills` in `package.json`. Tests check all three.
+- **A new skill or workflow:** add `kit/skills/<name>/SKILL.md` or `kit/workflows/<name>.js`, and list the file under `files` in `package.json`. Skills and workflows share one namespace, because both become slash commands. Tests check the format and the names; add tests for what a workflow does.
+- **Removing `@unreal`:** delete `participant.ts`, its registration in `extension.ts` and `chatParticipants` in `package.json`. Nothing else depends on it.
 - **Parser changes** that alter symbols: bump `PARSER_VERSION` in `engine/schema.ts` so engine indexes re-parse.
 - **Database changes:** bump `SCHEMA_VERSION`; a new schema means a new file, never a migration.
 - **Another question source for the evaluation kit:** add a generator to `generateQuestions`, whose expectations must come from the index, not from a model.

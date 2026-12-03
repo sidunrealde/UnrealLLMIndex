@@ -1,6 +1,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import * as path from 'path';
+import { MCP_SERVER_NAME, MEMORY_COMMANDS, memoryCommandText } from './agentInstructions';
 import { writeIndex, WriteOptions } from './emit';
 import { EngineProvider, renderEngineSection } from './engineContext';
 import { EngineInstall } from './engine/locate';
@@ -40,7 +41,7 @@ export function indexSections(ctx: Pick<ToolContext, 'project' | 'engine' | 'mem
 }
 
 export function createServer(index: ProjectIndex, options: ServerOptions): McpServer {
-    const server = new McpServer({ name: 'unreal-llm-index', version: options.version }, { instructions: SERVER_INSTRUCTIONS });
+    const server = new McpServer({ name: MCP_SERVER_NAME, version: options.version }, { instructions: SERVER_INSTRUCTIONS });
     const ctx: ToolContext = {
         project: index,
         engine: options.engine,
@@ -80,6 +81,15 @@ export function createServer(index: ProjectIndex, options: ServerOptions): McpSe
                 }
             },
         );
+    }
+    if (options.memory && !options.readOnlyMemory) {
+        // Slash commands in clients that list prompts, such as /mcp__unreal-llm-index__save in Claude Code.
+        // Without arguments: Claude Code would pass only the first word, and the model sees the whole command anyway
+        for (const command of MEMORY_COMMANDS) {
+            server.registerPrompt(command.prompt, { title: command.title, description: command.description }, () => ({
+                messages: [{ role: 'user', content: { type: 'text', text: memoryCommandText(command) } }],
+            }));
+        }
     }
     return server;
 }

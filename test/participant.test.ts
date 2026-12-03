@@ -8,7 +8,8 @@ import { EngineInstall, locateEngine } from '../src/engine/locate';
 import { syncEngineIndex } from '../src/engine/sync';
 import { ProjectIndex } from '../src/indexer';
 import { MemoryStore } from '../src/memory';
-import { elideToolResults, handleChatRequest, historyMessages, identifiersIn } from '../src/participant';
+import { elideToolResults, identifiersIn } from '../src/chatLoop';
+import { handleChatRequest, historyMessages } from '../src/participant';
 import { limitsFor, ToolContext } from '../src/tools';
 import {
     ChatRequestTurn,

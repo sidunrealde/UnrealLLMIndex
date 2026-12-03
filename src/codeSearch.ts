@@ -54,7 +54,7 @@ export async function searchEngineCode(
     const filter = options.filter?.trim().toLowerCase();
     const files = target.paths.flatMap(dir => handle.index.filesUnder(dir)).filter(rel => !target.globs || !filter || rel.toLowerCase().includes(filter));
     if (files.length > 3000) {
-        throw new Error(`Searching ${files.length} engine files needs ripgrep, which wasn't found. Pass a narrower path_filter (a module, plugin or folder name).`);
+        throw new Error(`Searching ${files.length} engine files needs ripgrep, which wasn't found. Pass a narrower path_filter (a module, plugin or folder name), or have the user install ripgrep.`);
     }
     const result = searchFiles(files, rel => handle.index.readFileLines(rel), toRegex(options.pattern, options.ignoreCase), options.maxResults);
     return { ...result, label: target.label };

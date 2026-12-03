@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-03
+
+### Added
+- **Claude Code.** **Set Up Claude Code** registers the index with Claude Code for the current project. Claude Code gets the same tools, engine index and project memory. Extension and VS Code updates don't break the registration.
+- **`/unreal-save` and `/unreal-memory`** in VS Code chat, replacing `@unreal /save` and `@unreal /memory`. MCP clients that list prompts, such as Claude Code, get them as `save` and `memory`.
+- **Skills and workflows to install into a project.** **Install Skills and Workflows**, or `skills install` on the command line, adds them for VS Code chat, Claude Code or both. Installing again updates them and keeps the files you edited.
+  - **Eight skills:** `unreal-impact`, `unreal-implement`, `unreal-review`, `unreal-build-fix`, `unreal-crash`, `unreal-upgrade`, `unreal-onboard` and `unreal-memory-check`.
+  - **Three Claude Code workflows** that run several agents: `unreal-deep-review`, `unreal-upgrade-audit` and `unreal-map-project`.
+
+### Changed
+- **The Unreal agent is offered in every chat session type.** It was limited to VS Code's Local harness, so it was missing from the Copilot harness, where new sessions start.
+- **The MCP server is now called `unreal-llm-index`** instead of `Unreal LLM Index`. The Copilot harness compares the names in an agent's tool list with the server's name as it is, so the Unreal agent would have had no index tools there. Agent files copied to a workspace keep working. VS Code may ask once more before running the tools that save memory notes.
+- **`read_symbol` shows `UE_DEPRECATED`** above a declaration, so models see that something is deprecated and what replaces it.
+
+### Deprecated
+- **`@unreal`.** VS Code has deprecated chat participants and plans to remove the harness that runs them in February 2027. Use the Unreal agent and the new commands instead.
+
+### Fixed
+- Evaluation runs refuse a memory write even if the model calls a tool it wasn't offered.
+
 ## [0.5.1] - 2026-09-28
 
 ### Added

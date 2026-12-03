@@ -100,6 +100,46 @@ describe('MCP tools', () => {
         expect(projectOnly.text).toMatch(/^No symbol named/);
     });
 
+    it('read_symbol includes the deprecation above a declaration', async () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ue-llm-index-deprecated-'));
+        try {
+            fs.mkdirSync(path.join(dir, 'Source/Game'), { recursive: true });
+            fs.writeFileSync(path.join(dir, 'Game.uproject'), '{"Modules":[{"Name":"Game"}]}');
+            fs.writeFileSync(path.join(dir, 'Source/Game/Game.Build.cs'), 'public class Game : ModuleRules {}');
+            fs.writeFileSync(path.join(dir, 'Source/Game/Thing.h'), `#pragma once
+UCLASS()
+class AThing : public AActor
+{
+	GENERATED_BODY()
+public:
+	/** How often. */
+	UE_DEPRECATED(5.5, "Use SetRate().")
+	UPROPERTY(EditAnywhere)
+	float Rate;
+
+	UE_DEPRECATED(5.3, "Use "
+		"NewGo().")
+	UFUNCTION(BlueprintCallable)
+	void Go();
+
+	UE_DEPRECATED(5.1, "Gone.") void Inline();
+	void AfterInline();
+
+	void NewGo();
+};
+`);
+            const project = new ProjectIndex(dir);
+            project.refresh(true);
+            const read = async (name: string) => (await runTool('read_symbol', { name }, { project, limits: limitsFor() })).text;
+            expect(await read('AThing::Rate')).toMatch(/^\/\/ Thing\.h:8-10\n +8\| \tUE_DEPRECATED\(5\.5, "Use SetRate\(\)\."\)\n/);
+            expect(await read('AThing::Go')).toContain('NewGo().');
+            expect(await read('AThing::AfterInline')).not.toContain('DEPRECATED');
+            expect(await read('AThing::NewGo')).not.toContain('DEPRECATED');
+        } finally {
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
     it('read_symbol lists each candidate once for ambiguous names', async () => {
         const { text } = await call('read_symbol', { name: 'Interact' });
         expect(text).toContain('is ambiguous');

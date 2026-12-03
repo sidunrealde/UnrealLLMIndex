@@ -1,8 +1,8 @@
 {
   "name": "unreal-llm-index",
   "displayName": "Unreal LLM Index",
-  "version": "0.5.1",
-  "description": "Unreal Engine-aware index of your UE C++ project, its engine and Marketplace (Fab) plugins for any LLM in VS Code chat: find code and its callers, keep project memory across sessions, and evaluate how well your model answers.",
+  "version": "0.6.0",
+  "description": "Unreal Engine-aware index of your UE C++ project, its engine and Marketplace (Fab) plugins for any LLM in VS Code chat and for Claude Code: find code and its callers, keep project memory across sessions, install skills for common Unreal tasks, and evaluate how well your model answers.",
   "publisher": "sidunrealde",
   "license": "MIT",
   "author": "Siddartha Gonnabattula",
@@ -26,6 +26,8 @@
     "ue5",
     "llm",
     "mcp",
+    "claude-code",
+    "skills",
     "ai",
     "chat",
     "code-index",
@@ -55,6 +57,19 @@
     "dist/parseWorker.js",
     "dist/agent-smoke.js",
     "agents/unreal.agent.md",
+    "skills/unreal-memory/SKILL.md",
+    "skills/unreal-save/SKILL.md",
+    "kit/skills/unreal-build-fix/SKILL.md",
+    "kit/skills/unreal-crash/SKILL.md",
+    "kit/skills/unreal-impact/SKILL.md",
+    "kit/skills/unreal-implement/SKILL.md",
+    "kit/skills/unreal-memory-check/SKILL.md",
+    "kit/skills/unreal-onboard/SKILL.md",
+    "kit/skills/unreal-review/SKILL.md",
+    "kit/skills/unreal-upgrade/SKILL.md",
+    "kit/workflows/unreal-deep-review.js",
+    "kit/workflows/unreal-map-project.js",
+    "kit/workflows/unreal-upgrade-audit.js",
     "images/icon.png",
     "docs/DESIGN.md",
     "docs/USER_GUIDE.md",
@@ -113,6 +128,16 @@
       {
         "command": "unrealLlmIndex.copyUnrealAgent",
         "title": "Copy Unreal Agent to Workspace",
+        "category": "Unreal LLM Index"
+      },
+      {
+        "command": "unrealLlmIndex.setupClaudeCode",
+        "title": "Set Up Claude Code",
+        "category": "Unreal LLM Index"
+      },
+      {
+        "command": "unrealLlmIndex.installSkills",
+        "title": "Install Skills and Workflows",
         "category": "Unreal LLM Index"
       },
       {
@@ -188,7 +213,7 @@
           "type": "number",
           "default": 8000,
           "minimum": 0,
-          "markdownDescription": "Largest tool result, in tokens (about 3.5 characters each). Raise it for long-context models, lower it for small ones. `0` sizes results for `@unreal` to the model (6% of its input limit)."
+          "markdownDescription": "Largest tool result, in tokens (about 3.5 characters each). Raise it for long-context models, lower it for small ones. `0` sizes results to the model (6% of its input limit) in evaluation runs and `@unreal`; agents then get the default."
         },
         "unrealLlmIndex.maxReadLines": {
           "type": "number",
@@ -200,7 +225,7 @@
           "type": "number",
           "default": 15,
           "minimum": 1,
-          "description": "Most rounds of tool calls @unreal makes for one question."
+          "description": "Most rounds of tool calls for one question, in evaluation runs and @unreal."
         }
       }
     },
@@ -209,7 +234,7 @@
         "id": "unrealLlmIndex.unreal",
         "name": "unreal",
         "fullName": "Unreal",
-        "description": "Ask about this Unreal project, its engine and plugins",
+        "description": "Deprecated: use the Unreal agent. Ask about this Unreal project, its engine and plugins",
         "isSticky": true,
         "commands": [
           {
@@ -226,10 +251,17 @@
     "chatAgents": [
       {
         "path": "./agents/unreal.agent.md",
-        "when": "unrealLlmIndex.hasProject && !unrealLlmIndex.hasWorkspaceAgent",
-        "sessionTypes": [
-          "local"
-        ]
+        "when": "unrealLlmIndex.hasProject && !unrealLlmIndex.hasWorkspaceAgent"
+      }
+    ],
+    "chatSkills": [
+      {
+        "path": "./skills/unreal-save/SKILL.md",
+        "when": "unrealLlmIndex.hasProject && config.unrealLlmIndex.memory.enabled"
+      },
+      {
+        "path": "./skills/unreal-memory/SKILL.md",
+        "when": "unrealLlmIndex.hasProject && config.unrealLlmIndex.memory.enabled"
       }
     ]
   },
